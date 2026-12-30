@@ -11,6 +11,7 @@ mod config;
 mod folders;
 mod mem;
 mod scroll;
+mod sort;
 mod ui;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,7 +151,12 @@ unsafe extern "C" fn init() -> bool {
     }
 
     let config = config::load();
-    log::info!("hf_ship_select: verbose_logging={}", config.verbose_logging);
+    log::info!(
+        "hf_ship_select: verbose_logging={}, sort_order={:?}",
+        config.verbose_logging,
+        config.sort_order
+    );
+    sort::init(config.sort_order);
     config::install(config);
 
     if INSTALLED.load(Ordering::Relaxed) {

@@ -4,6 +4,8 @@ use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::sort::SortOrder;
+
 pub(crate) const PATH: &str = "Modloader/config/ship_select.json";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -11,12 +13,15 @@ pub(crate) const PATH: &str = "Modloader/config/ship_select.json";
 pub(crate) struct Config {
     /// Log scroll bar creation, range changes and camera/slider syncing.
     pub verbose_logging: bool,
+    /// Initial ship card sort order; the on-screen buttons cycle it for the session.
+    pub sort_order: SortOrder,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             verbose_logging: false,
+            sort_order: SortOrder::default(),
         }
     }
 }
@@ -55,9 +60,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_defaults_are_quiet() {
+    fn the_defaults_are_quiet_and_keep_the_vanilla_price_order() {
         let config = Config::default();
         assert!(!config.verbose_logging);
+        assert_eq!(config.sort_order, SortOrder::PriceAsc);
     }
 
     #[test]
@@ -66,5 +72,18 @@ mod tests {
             serde_json::from_str(include_str!("../release/Modloader/config/ship_select.json"))
                 .expect("the shipped config parses");
         assert_eq!(config, Config::default());
+    }
+
+    #[test]
+    fn a_missing_sort_order_falls_back_to_the_default() {
+        let config: Config = serde_json::from_str("{\"verbose_logging\": true}").unwrap();
+        assert!(config.verbose_logging);
+        assert_eq!(config.sort_order, SortOrder::PriceAsc);
+    }
+
+    #[test]
+    fn a_configured_sort_order_is_read() {
+        let config: Config = serde_json::from_str("{\"sort_order\": \"name_desc\"}").unwrap();
+        assert_eq!(config.sort_order, SortOrder::NameDesc);
     }
 }

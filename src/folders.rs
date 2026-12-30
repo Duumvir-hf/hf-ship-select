@@ -14,7 +14,7 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use patchy::{ReturnType, Trampoline};
 
-use crate::{mem, ui};
+use crate::{mem, sort, ui};
 
 /// `Fleet_RebuildShipListByValue` entry (`0x140216f00`): called just before the preselect screen
 /// builds its ship list from `LIB_SHIPS`.
@@ -47,6 +47,12 @@ const NODE_OWNER: usize = 0xb8;
 const CREATURE_SHIP_NAME: usize = 0xa90;
 /// `Creature` battle TWR stat written by `Creature_CalculateStats`.
 const CREATURE_BATTLE_TWR: usize = 0x1604;
+/// `Creature` telemetry stats used by the extra sort orders.
+const CREATURE_PRICE: usize = 0x15d0;
+const CREATURE_MASS: usize = 0x15b8;
+/// `Creature_GetRoleClassCode(Creature *this)`: 1 attack, 2 interceptor, 3 carrier,
+/// 4 strategic, 5 auxiliary (0..5 when unreadable).
+const CREATURE_GET_ROLE_CLASS_CODE: usize = 0x1_4007_12d0;
 
 /// `Gui` vtable in the Steam 1.163 image; copied at start-up with the click slot replaced.
 const GUI_VTABLE: usize = 0x1_4036_0ed8;
@@ -74,6 +80,23 @@ const CARD_NAME: &[u8] = b"PRESELECT_CARD\0";
 /// Folder card identifiers start with this prefix (never `PRESELECT`, which the game destroys).
 const FOLDER_PREFIX: &[u8] = b"HF_SHIP_FOLDER_";
 const BACK_PREFIX: &[u8] = b"HF_SHIP_BACK_";
+/// Sort button identifiers start with these prefixes (the generation suffix follows).
+const SORT_KEY_PREFIX: &[u8] = b"HF_SHIP_SORT_KEY";
+const SORT_DIR_PREFIX: &[u8] = b"HF_SHIP_SORT_DIR";
+
+/// Preselect grid zoom (`ZOOM_LEVEL` in this screen; world units to screen pixels).
+const PRESELECT_ZOOM: f32 = 7.000_007;
+
+/// Sort control anchors: in world space, so they scroll with the desk/background/cards instead of
+/// staying fixed on the monitor. At scroll row 0 they land in the band between the caption art
+/// (bottom at 177 px from the top) and the first card row (top at 223.5 px), left of the grid.
+const SORT_WORLD_Y: f32 = -340.0 / PRESELECT_ZOOM;
+const SORT_KEY_WORLD_X: f32 = -285.0 / PRESELECT_ZOOM;
+const SORT_DIR_WORLD_X: f32 = -137.0 / PRESELECT_ZOOM;
+/// Screen-space button size in the virtual 1920x1080 frame.
+const SORT_KEY_WIDTH: f32 = 200.0;
+const SORT_DIR_WIDTH: f32 = 84.0;
+const SORT_BUTTON_HEIGHT: f32 = 36.0;
 
 const SHOWN: i32 = 2;
 
@@ -134,6 +157,14 @@ struct Screen {
     back_slot: Option<usize>,
     back_last_x: f32,
     back_last_y: f32,
+    sort_key_gui: usize,
+    sort_dir_gui: usize,
+    /// Sort order whose labels are currently shown on the sort buttons.
+    sort_labels: Option<sort::SortOrder>,
+    sort_key_last_x: f32,
+    sort_key_last_y: f32,
+    sort_dir_last_x: f32,
+    sort_dir_last_y: f32,
     /// Relative folder path of the open folder; empty string is the main (root) view.
     current: String,
     layout_dirty: bool,
@@ -378,14 +409,14 @@ fn first_child_owner(node: usize) -> usize {
     mem::pointer(data + NODE_OWNER)
 }
 
-/// Reads an engine `EscadraName` (`ptr/ss0, len, cap`) into a lossy string for logs.
-fn read_escadra_string(address: usize) -> String {
+/// Reads an engine `EscadraName` (`ptr/ss0, len, cap`) as raw single-byte engine bytes.
+fn read_escadra_bytes(address: usize) -> Vec<u8> {
     if !mem::readable(address, 0x20) {
-        return String::new();
+        return Vec::new();
     }
     let length = mem::u64_or(address + 0x10, 0) as usize;
     if length == 0 || length > 256 {
-        return String::new();
+        return Vec::new();
     }
     let capacity = mem::u64_or(address + 0x18, 0) as usize;
     let buffer = if capacity < 16 {
@@ -394,11 +425,15 @@ fn read_escadra_string(address: usize) -> String {
         mem::pointer(address)
     };
     if buffer == 0 || !mem::readable(buffer, length) {
-        return String::new();
+        return Vec::new();
     }
     // SAFETY: just proved readable for `length` bytes.
-    let bytes = unsafe { std::slice::from_raw_parts(buffer as *const u8, length) };
-    String::from_utf8_lossy(bytes).into_owned()
+    unsafe { std::slice::from_raw_parts(buffer as *const u8, length) }.to_vec()
+}
+
+/// Reads an engine `EscadraName` into a lossy string for logs.
+fn read_escadra_string(address: usize) -> String {
+    String::from_utf8_lossy(&read_escadra_bytes(address)).into_owned()
 }
 
 fn creature_name(creature: usize) -> String {
@@ -406,6 +441,38 @@ fn creature_name(creature: usize) -> String {
         String::new()
     } else {
         read_escadra_string(creature + CREATURE_SHIP_NAME)
+    }
+}
+
+/// Collects the sort values of one ship card from its linked node and root creature.
+fn ship_key(gui: usize, node: usize) -> sort::ShipKey {
+    let creature = first_child_owner(node);
+    if creature == 0 || !mem::readable(creature + CREATURE_PRICE, 8) {
+        return sort::ShipKey {
+            gui,
+            name: Vec::new(),
+            price: 0.0,
+            mass: 0.0,
+            twr: 0.0,
+            role: 0,
+        };
+    }
+
+    let name = sort::fold_name(&read_escadra_bytes(creature + CREATURE_SHIP_NAME));
+    let price = mem::f32_or(creature + CREATURE_PRICE, 0.0);
+    let mass = mem::f32_or(creature + CREATURE_MASS, 0.0);
+    let twr = mem::f32_or(creature + CREATURE_BATTLE_TWR, 0.0);
+    let role_code: unsafe extern "C" fn(usize) -> i32 =
+        unsafe { std::mem::transmute(CREATURE_GET_ROLE_CLASS_CODE) };
+    // SAFETY: `creature` is a live root Creature on the game thread.
+    let role = unsafe { role_code(creature) };
+    sort::ShipKey {
+        gui,
+        name,
+        price,
+        mass,
+        twr,
+        role,
     }
 }
 
@@ -443,10 +510,33 @@ fn slot_world(slot: usize) -> (f32, f32) {
     (GRID_X0 + column * GRID_STEP_X, GRID_Y0 + row * GRID_STEP_Y)
 }
 
+/// Screen-space position (centre-origin virtual 1920x1080 frame) of a world coordinate.
+fn world_screen(world_x: f32, world_y: f32, camera_x: f32, camera_y: f32, zoom: f32) -> (f32, f32) {
+    ((world_x - camera_x) * zoom, (world_y - camera_y) * zoom)
+}
+
 /// Screen-space position (centre-origin virtual 1920x1080 frame) of a grid slot.
 fn slot_screen(slot: usize, camera_x: f32, camera_y: f32, zoom: f32) -> (f32, f32) {
     let (world_x, world_y) = slot_world(slot);
-    ((world_x - camera_x) * zoom, (world_y - camera_y) * zoom)
+    world_screen(world_x, world_y, camera_x, camera_y, zoom)
+}
+
+fn camera() -> (f32, f32, f32) {
+    (
+        mem::f32_or(TARGET_SCREEN_X, 0.0),
+        mem::f32_or(TARGET_SCREEN_Y, 0.0),
+        mem::f32_or(ZOOM_LEVEL, PRESELECT_ZOOM),
+    )
+}
+
+fn sort_key_screen() -> (f32, f32) {
+    let (camera_x, camera_y, zoom) = camera();
+    world_screen(SORT_KEY_WORLD_X, SORT_WORLD_Y, camera_x, camera_y, zoom)
+}
+
+fn sort_dir_screen() -> (f32, f32) {
+    let (camera_x, camera_y, zoom) = camera();
+    world_screen(SORT_DIR_WORLD_X, SORT_WORLD_Y, camera_x, camera_y, zoom)
 }
 
 /// Runs once per frame while the preselect screen is shown (before the scroll bar sync).
@@ -540,6 +630,11 @@ fn start_screen(screen: &mut Screen, done: usize, cards: Vec<(usize, usize)>, el
     if screen.back_gui != 0 && elements.contains(&screen.back_gui) {
         ui::hide(screen.back_gui);
     }
+    for gui in [screen.sort_key_gui, screen.sort_dir_gui] {
+        if gui != 0 && elements.contains(&gui) {
+            ui::hide(gui);
+        }
+    }
 
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     let missing = cards.iter().filter(|(_, node)| *node == 0).count();
@@ -613,14 +708,20 @@ fn apply_layout(screen: &mut Screen) {
     }
 
     let mut ship_slots: HashMap<usize, usize> = HashMap::new();
-    for &(gui, _) in &screen.cards {
+    let mut members: Vec<sort::ShipKey> = Vec::new();
+    for &(gui, node) in &screen.cards {
         if card_folder
             .get(&gui)
             .is_some_and(|folder| *folder == current)
         {
-            ship_slots.insert(gui, slot);
-            slot += 1;
+            members.push(ship_key(gui, node));
         }
+    }
+    let order = sort::current();
+    sort::sort_ships(&mut members, order);
+    for member in &members {
+        ship_slots.insert(member.gui, slot);
+        slot += 1;
     }
     screen.tiles = slot;
 
@@ -721,6 +822,66 @@ fn apply_layout(screen: &mut Screen) {
         hide_subtree(screen, screen.back_gui);
     }
 
+    // Sort control: a key button and a direction button anchored in world space so they scroll
+    // with the desk instead of staying fixed on the monitor.
+    if screen.sort_key_gui == 0 {
+        let name = format!("HF_SHIP_SORT_KEY_G{}\0", screen.generation);
+        let markup = sort::key_button_markup(order);
+        let (x, y) = sort_key_screen();
+        let built = unsafe {
+            ui::build_button(
+                name.as_bytes(),
+                &markup,
+                x,
+                y,
+                SORT_KEY_WIDTH,
+                SORT_BUTTON_HEIGHT,
+                vtable,
+            )
+        };
+        if let Some(gui) = built {
+            screen.sort_key_gui = gui;
+            screen.sort_key_last_x = x;
+            screen.sort_key_last_y = y;
+        } else {
+            log::error!("hf_ship_select: could not build the sort key button");
+        }
+    }
+    if screen.sort_dir_gui == 0 {
+        let name = format!("HF_SHIP_SORT_DIR_G{}\0", screen.generation);
+        let markup = sort::direction_button_markup(order);
+        let (x, y) = sort_dir_screen();
+        let built = unsafe {
+            ui::build_button(
+                name.as_bytes(),
+                &markup,
+                x,
+                y,
+                SORT_DIR_WIDTH,
+                SORT_BUTTON_HEIGHT,
+                vtable,
+            )
+        };
+        if let Some(gui) = built {
+            screen.sort_dir_gui = gui;
+            screen.sort_dir_last_x = x;
+            screen.sort_dir_last_y = y;
+        } else {
+            log::error!("hf_ship_select: could not build the sort direction button");
+        }
+    }
+    if screen.sort_labels != Some(order) {
+        if screen.sort_key_gui != 0 {
+            let markup = sort::key_button_markup(order);
+            unsafe { ui::set_label(screen.sort_key_gui, &markup, SORT_BUTTON_HEIGHT) };
+        }
+        if screen.sort_dir_gui != 0 {
+            let markup = sort::direction_button_markup(order);
+            unsafe { ui::set_label(screen.sort_dir_gui, &markup, SORT_BUTTON_HEIGHT) };
+        }
+        screen.sort_labels = Some(order);
+    }
+
     if mapped_cards == 0 && loaded_total > 0 {
         log::warn!(
             "hf_ship_select: {loaded_total} sub-folder ship(s) loaded but none of the {} cards links to them",
@@ -730,7 +891,7 @@ fn apply_layout(screen: &mut Screen) {
 
     if crate::config::verbose() {
         log::info!(
-            "hf_ship_select: view '{}' applied (tiles={}, folders={}, ships={}, back={}, mapped_cards={mapped_cards}/{loaded_total})",
+            "hf_ship_select: view '{}' applied (tiles={}, folders={}, ships={}, back={}, sort={:?}, mapped_cards={mapped_cards}/{loaded_total})",
             if current.is_empty() {
                 "<root>"
             } else {
@@ -739,18 +900,17 @@ fn apply_layout(screen: &mut Screen) {
             screen.tiles,
             subfolders.len(),
             ship_slots.len(),
-            screen.back_slot.is_some()
+            screen.back_slot.is_some(),
+            order
         );
     }
 
     screen.layout_dirty = false;
 }
 
-/// Keeps the screen-space folder cards aligned with the scrolled card grid.
+/// Keeps the screen-space overlay cards and sort buttons aligned with the scrolled desk.
 fn position_overlay_cards(screen: &mut Screen) {
-    let camera_x = mem::f32_or(TARGET_SCREEN_X, 0.0);
-    let camera_y = mem::f32_or(TARGET_SCREEN_Y, 0.0);
-    let zoom = mem::f32_or(ZOOM_LEVEL, 7.000_007);
+    let (camera_x, camera_y, zoom) = camera();
 
     for card in &mut screen.folder_cards {
         let Some(slot) = card.slot else {
@@ -772,6 +932,23 @@ fn position_overlay_cards(screen: &mut Screen) {
                 screen.back_last_x = x;
                 screen.back_last_y = y;
             }
+        }
+    }
+
+    if screen.sort_key_gui != 0 {
+        let (x, y) = world_screen(SORT_KEY_WORLD_X, SORT_WORLD_Y, camera_x, camera_y, zoom);
+        if !close(screen.sort_key_last_x, x) || !close(screen.sort_key_last_y, y) {
+            ui::place_card(screen.sort_key_gui, x, y);
+            screen.sort_key_last_x = x;
+            screen.sort_key_last_y = y;
+        }
+    }
+    if screen.sort_dir_gui != 0 {
+        let (x, y) = world_screen(SORT_DIR_WORLD_X, SORT_WORLD_Y, camera_x, camera_y, zoom);
+        if !close(screen.sort_dir_last_x, x) || !close(screen.sort_dir_last_y, y) {
+            ui::place_card(screen.sort_dir_gui, x, y);
+            screen.sort_dir_last_x = x;
+            screen.sort_dir_last_y = y;
         }
     }
 }
@@ -808,14 +985,36 @@ unsafe extern "C" fn on_card_click(gui: usize, button: i32, _ctx: usize) -> bool
         if button != 1 || gui == 0 {
             return false;
         }
-        // Only act on our own overlay cards; other elements cannot carry this vtable.
-        if !ui::name_starts_with(gui, FOLDER_PREFIX) && !ui::name_starts_with(gui, BACK_PREFIX) {
+        // Only act on our own overlay elements; other elements cannot carry this vtable.
+        if !ui::name_starts_with(gui, FOLDER_PREFIX)
+            && !ui::name_starts_with(gui, BACK_PREFIX)
+            && !ui::name_starts_with(gui, SORT_KEY_PREFIX)
+            && !ui::name_starts_with(gui, SORT_DIR_PREFIX)
+        {
             return false;
         }
 
         let mut screen = screen();
         if !screen.active {
             return false;
+        }
+        if screen.sort_key_gui != 0 && gui == screen.sort_key_gui {
+            let current = sort::current();
+            let next = current.with_key(current.key().next());
+            sort::set_current(next);
+            screen.layout_dirty = true;
+            screen.reset_requested = true;
+            log::info!("hf_ship_select: sort key button -> {next:?}");
+            return true;
+        }
+        if screen.sort_dir_gui != 0 && gui == screen.sort_dir_gui {
+            let current = sort::current();
+            let next = current.toggled_direction();
+            sort::set_current(next);
+            screen.layout_dirty = true;
+            screen.reset_requested = true;
+            log::info!("hf_ship_select: sort direction button -> {next:?}");
+            return true;
         }
         if screen.back_gui != 0 && gui == screen.back_gui {
             screen.pending_nav = Some(Nav::Up);
@@ -902,5 +1101,45 @@ mod tests {
         assert!(text.contains("LIGHT@10"));
         assert!(text.contains("FOLDER - 1 SHIP"));
         assert!(!text.contains("SHIPS"));
+    }
+
+    #[test]
+    fn the_role_class_code_is_the_v163_creature_classifier() {
+        assert_eq!(CREATURE_GET_ROLE_CLASS_CODE, 0x1400712d0);
+    }
+
+    #[test]
+    fn sort_button_identifiers_are_ours_and_never_preselect() {
+        assert_eq!(SORT_KEY_PREFIX, b"HF_SHIP_SORT_KEY");
+        assert_eq!(SORT_DIR_PREFIX, b"HF_SHIP_SORT_DIR");
+        assert!(!SORT_KEY_PREFIX.starts_with(b"PRESELECT"));
+        assert!(!SORT_DIR_PREFIX.starts_with(b"PRESELECT"));
+    }
+
+    #[test]
+    fn sort_buttons_sit_between_the_caption_and_the_card_grid_and_scroll_with_the_desk() {
+        // Top-left pixels in the 1920x1080 frame at scroll row 0: caption ends at y=177, first card
+        // row starts at y=223.5; the buttons occupy y=182..218 and x=575..865.
+        let (key_x, key_y) = world_screen(SORT_KEY_WORLD_X, SORT_WORLD_Y, 0.0, 0.0, PRESELECT_ZOOM);
+        let (dir_x, dir_y) = world_screen(SORT_DIR_WORLD_X, SORT_WORLD_Y, 0.0, 0.0, PRESELECT_ZOOM);
+        let key_top = 540.0 + key_y - SORT_BUTTON_HEIGHT * 0.5;
+        let dir_top = 540.0 + dir_y - SORT_BUTTON_HEIGHT * 0.5;
+        assert!((key_top - 182.0).abs() < 0.01);
+        assert!((dir_top - 182.0).abs() < 0.01);
+        let key_left = 960.0 + key_x - SORT_KEY_WIDTH * 0.5;
+        let dir_right = 960.0 + dir_x + SORT_DIR_WIDTH * 0.5;
+        assert!((key_left - 575.0).abs() < 0.01);
+        assert!((dir_right - 865.0).abs() < 0.01);
+        assert!(key_top + SORT_BUTTON_HEIGHT <= 223.5);
+        assert!(dir_right <= 960.0);
+
+        // Scrolling moves the camera down one row; the buttons move up with the cards, staying at
+        // the same world position on the desk.
+        let scaled = |x: f32, y: f32, camera: f32| world_screen(x, y, 0.0, camera, PRESELECT_ZOOM);
+        let (_, scrolled_y) = scaled(SORT_KEY_WORLD_X, SORT_WORLD_Y, GRID_STEP_Y);
+        assert!((scrolled_y - (key_y - GRID_STEP_Y * PRESELECT_ZOOM)).abs() < 0.01);
+        let (_, card_y) = slot_screen(0, 0.0, GRID_STEP_Y, PRESELECT_ZOOM);
+        let (_, card_y0) = slot_screen(0, 0.0, 0.0, PRESELECT_ZOOM);
+        assert!((card_y - card_y0 - (scrolled_y - key_y)).abs() < 0.01);
     }
 }

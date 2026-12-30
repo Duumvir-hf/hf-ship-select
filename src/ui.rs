@@ -69,6 +69,8 @@ const GUI_VALUE: usize = 0xa80;
 const GUI_MIN: usize = 0xa84;
 const GUI_MAX: usize = 0xa88;
 const GUI_BACKNAME: usize = 0xab8;
+const GUI_BACKNAME_FOCUS: usize = 0xad8;
+const GUI_BACKNAME_USE: usize = 0xaf8;
 const GUI_REGISTRY_CELL: usize = 0xba8;
 const GUI_CLICKABLE: usize = 0xca0;
 const GUI_CHECKABLE: usize = 0xca1;
@@ -430,6 +432,147 @@ unsafe fn layout_markup(gui: usize, markup: &[u8]) {
     let layout: LayoutTextFn = unsafe { std::mem::transmute(GUI_LAYOUT_TEXT) };
     // SAFETY: `name` points at a live EscadraName; the layout owns and tidies it.
     unsafe { layout(gui as *mut u8, name as *mut u8) };
+}
+
+/// Relays a rich-label markup on a live button and re-centres its text vertically.
+///
+/// # Safety
+///
+/// Must be called on the game thread for a live `Gui` element.
+pub(crate) unsafe fn set_label(gui: usize, markup: &[u8], height: f32) {
+    if gui == 0 || !mem::readable(gui + GUI_TEXT_HEIGHT, 4) {
+        return;
+    }
+    // SAFETY: `gui` is a live element on the game thread.
+    unsafe { layout_markup(gui, markup) };
+    let text_height = mem::i32_or(gui + GUI_TEXT_HEIGHT, 0) as f32;
+    // SAFETY: the text shift field was just proved readable/writable.
+    unsafe { mem::write::<f32>(gui + GUI_TEXT_SHIFT_Y, (height - text_height) * 0.5) };
+}
+
+/// Builds a screen-space button element with the native `gui_std` button art and a rich label.
+///
+/// `vtable` is the element's vtable (a copy of the Gui vtable with the click slot replaced).
+///
+/// # Safety
+///
+/// Must be called on the game thread while the preselect level root is alive.
+pub(crate) unsafe fn build_button(
+    name: &[u8],
+    markup: &[u8],
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    vtable: usize,
+) -> Option<usize> {
+    let root = world_root();
+    if root == 0 || !mem::readable(root, 0x18) {
+        log::error!("hf_ship_select: world root is null; cannot build button");
+        return None;
+    }
+    if vtable == 0 || !mem::readable(vtable, 8) {
+        log::error!("hf_ship_select: Gui vtable copy unavailable; cannot build button");
+        return None;
+    }
+
+    let new: NewFn = unsafe { std::mem::transmute(NEW_ALLOC) };
+    let constructor: GuiCtorFn = unsafe { std::mem::transmute(GUI_DEFAULT_CONSTRUCTOR) };
+    let raw = unsafe { new(GUI_SIZE) };
+    if raw.is_null() {
+        log::error!("hf_ship_select: allocation of a button failed");
+        return None;
+    }
+    // SAFETY: `raw` is a fresh Gui-sized allocation.
+    let gui = unsafe { constructor(raw, 0) } as usize;
+    if gui == 0 || !mem::readable(gui, GUI_SIZE) {
+        log::error!("hf_ship_select: Gui constructor returned a bad pointer");
+        return None;
+    }
+
+    unsafe {
+        // The custom vtable only differs in the click slot; every other entry is the engine's.
+        mem::write::<usize>(gui, vtable);
+        assign(gui + GUI_IDENTIFIER, name);
+        write_shell_flags(gui);
+        build_mesh(gui, width, height);
+    }
+
+    let set_position: SetPositionFn = unsafe { std::mem::transmute(GUI_SET_POSITION) };
+    let requested = [x, y];
+    unsafe { set_position(gui as *mut u8, requested.as_ptr()) };
+
+    // Register by identifier, then restore the exact hit-box size.
+    let register: CallFn = unsafe { std::mem::transmute(GUI_REGISTER) };
+    unsafe {
+        mem::write::<usize>(gui + GUI_REGISTRY_CELL, 0);
+        register(gui as *mut u8);
+        mem::write::<f32>(gui + BODY_HITBOX_WIDTH, width);
+        mem::write::<f32>(gui + BODY_HITBOX_HEIGHT, height);
+    }
+
+    // Attach under the current level root, then set the final position again.
+    let root_vtable = mem::pointer(root);
+    if root_vtable == 0 {
+        log::error!("hf_ship_select: world root has no vtable; hiding button");
+        unsafe { mem::write::<i32>(gui + NODE_STATE, 0) };
+        return None;
+    }
+    let add: AddFn = unsafe { std::mem::transmute(mem::pointer(root_vtable + NODE_ADD_SLOT)) };
+    unsafe {
+        add(root as *mut u8, gui as *mut u8, 0, 0);
+        set_position(gui as *mut u8, requested.as_ptr());
+    }
+
+    unsafe {
+        // Stage 0x3c: same layer as the vanilla cards, below the hover overview and HUD panels.
+        mem::write::<i32>(gui + BODY_STAGE, 0x3c);
+        mem::write::<i32>(gui + BODY_LAYER, 0);
+        mem::write::<i32>(gui + NODE_STATE, SHOWN);
+        mem::write::<u8>(gui + GUI_CLICKABLE, 1);
+        mem::write::<u8>(gui + GUI_CHECKABLE, 0);
+        mem::write::<u8>(gui + GUI_TEXTABLE, 0);
+        mem::write::<f32>(gui + GUI_FONT_SCALE, 1.0);
+        mem::write::<i32>(gui + GUI_ALIGN, 0);
+        mem::write::<f32>(gui + GUI_TEXT_SHIFT_X, 0.0);
+        mem::write::<f32>(gui + GUI_TEXT_SHIFT_Y, 0.0);
+    }
+
+    // Keep the native gray button art: drop the constructor defaults, then name the three
+    // `gui_std` distortion states and let GUI::Load resolve them.
+    let reset_strings: CallFn = unsafe { std::mem::transmute(GUI_RESET_STRINGS) };
+    unsafe {
+        reset_strings(gui as *mut u8);
+        assign(gui + GUI_BACKNAME, b"gui_std\0");
+        assign(gui + GUI_BACKNAME_FOCUS, b"gui_std_focus\0");
+        assign(gui + GUI_BACKNAME_USE, b"gui_std_click\0");
+    }
+
+    let markers: MarkersFn = unsafe { std::mem::transmute(BODY_UPDATE_HUD_MARKERS) };
+    unsafe { markers(gui as *mut u8, 1) };
+
+    let vtable = mem::pointer(gui);
+    let load: CallFn = unsafe { std::mem::transmute(mem::pointer(vtable + GUI_LOAD_SLOT)) };
+    unsafe { load(gui as *mut u8) };
+    unsafe { layout_markup(gui, markup) };
+
+    let text_height = mem::i32_or(gui + GUI_TEXT_HEIGHT, 0) as f32;
+    let text_width = mem::i32_or(gui + GUI_TEXT_WIDTH, 0);
+    unsafe {
+        mem::write::<f32>(gui + GUI_TEXT_SHIFT_Y, (height - text_height) * 0.5);
+    }
+
+    if find(name) != gui {
+        log::error!("hf_ship_select: button was built but not registered; hiding it");
+        unsafe { mem::write::<i32>(gui + NODE_STATE, 0) };
+        return None;
+    }
+
+    log::info!(
+        "hf_ship_select: button '{}' built gui={gui:#x} pos=({x:.1},{y:.1}) size={width:.0}x{height:.0} text={text_width}x{text_height:.0}",
+        String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]),
+    );
+    Some(gui)
 }
 
 /// Builds a screen-space card element (fixed-size box with a card-frame sprite and rich text).

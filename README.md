@@ -1,6 +1,6 @@
 # hf_ship_select
 
-Improved pre-campaign ship selection for HighFleet Steam 1.163: a real scroll bar for the ship grid and sub-folder cards for ships saved in sub-directories of `Ships/`.
+Improved pre-campaign ship selection for HighFleet Steam 1.163: a real scroll bar for the ship grid, sub-folder cards for ships saved in sub-directories of `Ships/`, and on-screen sort controls.
 
 ## Using
 
@@ -18,6 +18,9 @@ The release archive contains both.
 - Folder cards show the folder name and how many ships it contains; the scroll bar range follows the visible view.
 - Top-level ships (including the stock designs) stay in the main grid; the folder layer only changes which cards are visible, so selecting ships, hover stats and the deck panel work as usual.
 - Sub-folder ships are loaded at screen open through the game's own ship loader, so newly added or removed files under `Ships/` are picked up the next time the selection screen opens.
+- Two sort buttons sit above the card grid and scroll with the desk: the left button cycles the sort key (`PRICE`, `NAME`, `MASS`, `TWR`, `ROLE`) and the right button toggles `ASC` / `DESC`.
+- Sorting applies to the current view's ships (top-level ships in the main grid, direct ships inside a folder); folder cards stay alphabetical and `BACK` stays first.
+- Changing the sort order resets the scroll bar to the top row; the chosen order persists for the session and starts from `sort_order` in the config.
 
 ## Configuration
 
@@ -25,13 +28,15 @@ The release archive contains both.
 
 ```json
 {
-  "verbose_logging": false
+  "verbose_logging": false,
+  "sort_order": "price_asc"
 }
 ```
 
 | Key | Default | Meaning |
 |---|---|---|
 | `verbose_logging` | `false` | Log scroll bar creation, range changes, camera/slider syncing, loaded sub-folder ships and folder view changes. |
+| `sort_order` | `"price_asc"` | Initial ship sort order. One of `price_asc`, `price_desc`, `name_asc`, `name_desc`, `mass_asc`, `mass_desc`, `twr_asc`, `twr_desc`, `role_asc`, `role_desc`; the on-screen buttons cycle it for the session. |
 
 The file is created with defaults if it is missing.
 

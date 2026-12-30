@@ -1,3 +1,4 @@
 {
-  "verbose_logging": false
+  "verbose_logging": false,
+  "sort_order": "price_asc"
 }
